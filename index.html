@@ -79,7 +79,13 @@
     </div>
 
     <div id="resultView">
-      <canvas id="resultCanvas"></canvas>
+      <div style="display:flex; flex-direction:column; align-items:center; gap:10px; width:100%; height:100%; justify-content:center;">
+        <canvas id="resultCanvas" style="max-height:60vh;"></canvas>
+        <div id="fileNameRow" style="width:100%; max-width:420px; background:transparent; padding:0;">
+          <label for="fileNameInput" style="font-size:12px; color:var(--dorado-claro); display:block; margin-bottom:6px;">Nombre del archivo (tomado del texto — revise y corrija si hace falta)</label>
+          <input type="text" id="fileNameInput" placeholder="Expediente">
+        </div>
+      </div>
     </div>
   </div>
 

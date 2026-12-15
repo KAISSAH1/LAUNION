@@ -503,6 +503,37 @@ document.getElementById('btnDeletePage').addEventListener('click', () => {
   closePagePreview();
 });
 
+// ---------- Nombre de archivo sugerido a partir del OCR de la primera página ----------
+function suggestFilename(words) {
+  if (!words || !words.length) return '';
+  // agrupa palabras en líneas según su posición vertical (y0), con tolerancia a la altura del texto
+  const sorted = [...words].sort((a, b) => a.y0 - b.y0);
+  const lines = [];
+  for (const w of sorted) {
+    const h = Math.max(8, w.y1 - w.y0);
+    let line = lines.find(l => Math.abs(l.y - w.y0) < h * 0.6);
+    if (!line) { line = { y: w.y0, items: [] }; lines.push(line); }
+    line.items.push(w);
+  }
+  lines.sort((a, b) => a.y - b.y);
+  // toma la primera línea con texto real (al menos 3 letras), ignorando líneas vacías o puro ruido
+  for (const line of lines) {
+    const text = line.items.sort((a, b) => a.x0 - b.x0).map(w => w.text).join(' ').trim();
+    const letters = (text.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length;
+    if (letters >= 3) return sanitizeFilename(text);
+  }
+  return '';
+}
+
+function sanitizeFilename(text) {
+  return text
+    .normalize('NFD').replace(/[̀-ͯ]/g, '') // quita tildes
+    .replace(/[^A-Za-z0-9 _-]/g, '') // solo caracteres seguros para nombre de archivo
+    .trim()
+    .replace(/\s+/g, '-')
+    .slice(0, 60);
+}
+
 // ---------- Generar PDF con capa de texto invisible (buscable) ----------
 let lastPdfBlob = null;
 els.btnFinishPdf.addEventListener('click', async () => {
@@ -536,13 +567,19 @@ els.btnFinishPdf.addEventListener('click', async () => {
   const img = new Image();
   img.onload = () => rc.getContext('2d').drawImage(img, 0, 0, first.width, first.height);
   img.src = first.imgDataUrl;
+
+  const dateStr = new Date().toISOString().slice(0, 10);
+  const guessed = suggestFilename(first.ocrWords);
+  document.getElementById('fileNameInput').value = (guessed || 'Expediente') + '-' + dateStr;
+
   setProgress(false);
   showView('resultView');
 });
 
 els.btnDownload.addEventListener('click', () => {
   if (!lastPdfBlob) return;
-  const fname = 'Expediente_' + new Date().toISOString().slice(0, 10) + '.pdf';
+  const raw = document.getElementById('fileNameInput').value.trim();
+  const fname = (sanitizeFilename(raw) || 'Expediente') + '.pdf';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(lastPdfBlob);
   a.download = fname;
