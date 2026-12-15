@@ -439,20 +439,32 @@ function getTesseractWorker() {
 // -o casi- cuando se confirme la primera página
 getTesseractWorker();
 
+function binarizeForSpeed(ctx, w, h) {
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+  // umbral simple a blanco/negro puro (la imagen ya viene con contraste estirado desde
+  // enhanceContrast); una imagen binaria es más rápida de leer para Tesseract que una en grises
+  const threshold = 150;
+  for (let i = 0; i < d.length; i += 4) {
+    const v = d[i] < threshold ? 0 : 255; // ya está en escala de grises (R=G=B)
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
 async function runOcr(canvas) {
   try {
     const worker = await getTesseractWorker();
     // el OCR no necesita la resolución completa: leer sobre una copia más chica es mucho
     // más rápido, y luego se reescalan las posiciones de las palabras a la imagen real
-    const OCR_MAX_WIDTH = 1600;
+    const OCR_MAX_WIDTH = 1100;
     const scale = Math.min(1, OCR_MAX_WIDTH / canvas.width);
-    let ocrCanvas = canvas;
-    if (scale < 1) {
-      ocrCanvas = document.createElement('canvas');
-      ocrCanvas.width = Math.round(canvas.width * scale);
-      ocrCanvas.height = Math.round(canvas.height * scale);
-      ocrCanvas.getContext('2d').drawImage(canvas, 0, 0, ocrCanvas.width, ocrCanvas.height);
-    }
+    const ocrCanvas = document.createElement('canvas');
+    ocrCanvas.width = Math.round(canvas.width * scale);
+    ocrCanvas.height = Math.round(canvas.height * scale);
+    const ocrCtx = ocrCanvas.getContext('2d');
+    ocrCtx.drawImage(canvas, 0, 0, ocrCanvas.width, ocrCanvas.height);
+    binarizeForSpeed(ocrCtx, ocrCanvas.width, ocrCanvas.height); // blanco/negro puro: Tesseract lee mas rapido
     const { data } = await worker.recognize(ocrCanvas);
     const inv = 1 / scale;
     return (data.words || []).map(w => ({
