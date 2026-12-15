@@ -503,7 +503,7 @@ document.getElementById('btnDownloadPage').addEventListener('click', () => {
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
   const blob = buildSinglePagePdf(page);
-  const guessed = suggestFilename(page.ocrWords);
+  const guessed = suggestFilename(page.ocrWords, page.height);
   const fname = (sanitizeFilename(guessed) || ('Pagina-' + (previewIndex + 1))) + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -536,7 +536,7 @@ document.getElementById('btnDeletePage').addEventListener('click', () => {
 });
 
 // ---------- Nombre de archivo sugerido a partir del OCR de la primera página ----------
-function suggestFilename(words) {
+function suggestFilename(words, pageHeight) {
   if (!words || !words.length) return '';
   // agrupa palabras en líneas según su posición vertical (y0), con tolerancia a la altura del texto
   const sorted = [...words].sort((a, b) => a.y0 - b.y0);
@@ -548,8 +548,12 @@ function suggestFilename(words) {
     line.items.push(w);
   }
   lines.sort((a, b) => a.y - b.y);
-  // toma la primera línea con texto real (al menos 3 letras), ignorando líneas vacías o puro ruido
-  for (const line of lines) {
+  // el membrete (logo, dirección, teléfonos) suele ocupar el tramo superior de la hoja;
+  // se ignora esa zona para que el nombre salga del título real del documento, no del membrete
+  const headerLimit = pageHeight ? pageHeight * 0.18 : 0;
+  const candidateLines = lines.filter(l => l.y >= headerLimit);
+  const searchLines = candidateLines.length ? candidateLines : lines; // si todo cayó en el membrete, igual intenta
+  for (const line of searchLines) {
     const text = line.items.sort((a, b) => a.x0 - b.x0).map(w => w.text).join(' ').trim();
     const letters = (text.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length;
     if (letters >= 3) return sanitizeFilename(text);
@@ -601,7 +605,7 @@ els.btnFinishPdf.addEventListener('click', async () => {
   img.src = first.imgDataUrl;
 
   const dateStr = new Date().toISOString().slice(0, 10);
-  const guessed = suggestFilename(first.ocrWords);
+  const guessed = suggestFilename(first.ocrWords, first.height);
   document.getElementById('fileNameInput').value = (guessed || 'Expediente') + '-' + dateStr;
 
   setProgress(false);
