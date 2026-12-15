@@ -1,0 +1,560 @@
+// Escáner de expedientes: cámara -> recorte/enderezado de perspectiva -> OCR -> PDF con texto buscable
+// Sin dependencias pesadas de visión por computador: la perspectiva se corrige con una
+// transformación homográfica calculada a mano y aplicada pixel a pixel sobre un canvas.
+
+const state = {
+  stream: null,
+  pages: [], // { imgDataUrl, width, height, ocrWords: [{text,x0,y0,x1,y1}] }
+  corners: null, // {tl,tr,br,bl} en coords de la imagen capturada
+  rawImage: null, // ImageBitmap/Image de la captura actual
+};
+
+const els = {
+  video: document.getElementById('video'),
+  camCanvas: document.getElementById('camCanvas'),
+  cropCanvas: document.getElementById('cropCanvas'),
+  cropWrap: document.getElementById('cropWrap'),
+  resultCanvas: document.getElementById('resultCanvas'),
+  camView: document.getElementById('camView'),
+  cropView: document.getElementById('cropView'),
+  resultView: document.getElementById('resultView'),
+  footerCam: document.getElementById('footerCam'),
+  footerCrop: document.getElementById('footerCrop'),
+  footerResult: document.getElementById('footerResult'),
+  btnCapture: document.getElementById('btnCapture'),
+  btnPickFile: document.getElementById('btnPickFile'),
+  fileInputFallback: document.getElementById('fileInputFallback'),
+  btnFinishPdf: document.getElementById('btnFinishPdf'),
+  btnRetake: document.getElementById('btnRetake'),
+  btnConfirmCrop: document.getElementById('btnConfirmCrop'),
+  btnNewScan: document.getElementById('btnNewScan'),
+  btnDownload: document.getElementById('btnDownload'),
+  pagesStrip: document.getElementById('pagesStrip'),
+  pageCount: document.getElementById('pageCount'),
+  status: document.getElementById('status'),
+  progressWrap: document.getElementById('progressWrap'),
+  progressText: document.getElementById('progressText'),
+  hintLine: document.getElementById('hintLine'),
+};
+
+function showView(name) {
+  for (const v of ['camView', 'cropView', 'resultView']) els[v].classList.toggle('active', v === name);
+  els.footerCam.style.display = name === 'camView' ? 'flex' : 'none';
+  els.footerCrop.style.display = name === 'cropView' ? 'flex' : 'none';
+  els.footerResult.style.display = name === 'resultView' ? 'flex' : 'none';
+  els.hintLine.style.display = name === 'cropView' ? 'block' : 'none';
+}
+
+function setProgress(active, text) {
+  els.progressWrap.classList.toggle('active', !!active);
+  if (text) els.progressText.textContent = text;
+}
+
+// ---------- Cámara ----------
+async function startCamera() {
+  try {
+    state.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1920 } },
+      audio: false,
+    });
+    els.video.srcObject = state.stream;
+    els.status.textContent = 'Apunta a la hoja completa y toca Capturar';
+  } catch (err) {
+    els.status.textContent = 'No se pudo abrir la cámara (' + err.message + '). Usa "Elegir foto".';
+  }
+}
+
+els.btnPickFile.addEventListener('click', () => els.fileInputFallback.click());
+els.fileInputFallback.addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => { state.rawImage = img; enterCropView(img); };
+  img.src = URL.createObjectURL(file);
+});
+
+els.btnCapture.addEventListener('click', () => {
+  const v = els.video;
+  const c = els.camCanvas;
+  c.width = v.videoWidth; c.height = v.videoHeight;
+  c.getContext('2d').drawImage(v, 0, 0);
+  const img = new Image();
+  img.onload = () => { state.rawImage = img; enterCropView(img); };
+  img.src = c.toDataURL('image/jpeg', 0.95);
+});
+
+// ---------- Vista de recorte con 4 esquinas arrastrables ----------
+let cropScale = 1;
+function enterCropView(img) {
+  showView('cropView');
+  const maxW = window.innerWidth - 20;
+  const maxH = window.innerHeight - 180;
+  const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+  cropScale = scale;
+  const cw = Math.round(img.width * scale), ch = Math.round(img.height * scale);
+  els.cropCanvas.width = cw; els.cropCanvas.height = ch;
+  const ctx = els.cropCanvas.getContext('2d');
+  ctx.drawImage(img, 0, 0, cw, ch);
+
+  // esquinas por defecto (mientras se detectan solas, o si falla la detección): 6% de margen
+  const mx = cw * 0.06, my = ch * 0.06;
+  state.corners = {
+    tl: { x: mx, y: my },
+    tr: { x: cw - mx, y: my },
+    br: { x: cw - mx, y: ch - my },
+    bl: { x: mx, y: ch - my },
+  };
+  renderCropOverlay();
+  setupHandles();
+
+  // intenta encuadrar solo la hoja con visión por computador; si lo logra, mueve los puntos ahí
+  // de forma gradual (no de un salto), para que se vea cómo se va ajustando
+  detectDocumentCorners(ctx, cw, ch).then(detected => {
+    if (detected) {
+      animateCorners(detected, 700, () => {
+        els.hintLine.textContent = 'Hoja detectada automáticamente — ajusta las esquinas si hace falta';
+      });
+    } else {
+      els.hintLine.textContent = 'No se detectó la hoja sola — arrastra las 4 esquinas amarillas a sus bordes';
+    }
+  });
+}
+
+function animateCorners(target, durationMs, onDone) {
+  const names = ['tl', 'tr', 'br', 'bl'];
+  const start = {};
+  for (const n of names) start[n] = { ...state.corners[n] };
+  const t0 = performance.now();
+  function easeInOutQuad(t) { return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
+  function step(now) {
+    const t = Math.min(1, (now - t0) / durationMs);
+    const e = easeInOutQuad(t);
+    for (const n of names) {
+      state.corners[n] = {
+        x: start[n].x + (target[n].x - start[n].x) * e,
+        y: start[n].y + (target[n].y - start[n].y) * e,
+      };
+    }
+    renderCropOverlay();
+    document.querySelectorAll('.handle').forEach(h => positionHandle(h, h.dataset.corner));
+    if (t < 1) requestAnimationFrame(step); else if (onDone) onDone();
+  }
+  requestAnimationFrame(step);
+}
+
+// ---------- Detección automática de la hoja (OpenCV.js: Canny + contornos) ----------
+// opencv.js pesa varios MB: se descarga recién al entrar a la primera pantalla de recorte,
+// no al cargar la página, para no competir por el ancho de banda con el lector de texto
+// (Tesseract), que es más importante y se necesita antes.
+let cvScriptRequested = false;
+function ensureCvScriptLoading() {
+  if (cvScriptRequested) return;
+  cvScriptRequested = true;
+  const s = document.createElement('script');
+  s.src = 'https://unpkg.com/@techstark/opencv-js/dist/opencv.js';
+  s.async = true;
+  document.head.appendChild(s);
+}
+
+function waitForCv(timeoutMs = 6000) {
+  ensureCvScriptLoading();
+  return new Promise(resolve => {
+    const start = Date.now();
+    (function check() {
+      if (window.cv && window.cv.Mat) return resolve(true);
+      if (Date.now() - start > timeoutMs) return resolve(false);
+      setTimeout(check, 150);
+    })();
+  });
+}
+
+function medianOf(mat) {
+  // histograma rápido de un Mat de 8 bits, 1 canal
+  const hist = new Array(256).fill(0);
+  const data = mat.data;
+  for (let i = 0; i < data.length; i++) hist[data[i]]++;
+  const total = data.length;
+  let acc = 0;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= total / 2) return v; }
+  return 128;
+}
+
+async function detectDocumentCorners(ctx, cw, ch) {
+  const ready = await waitForCv();
+  if (!ready || !window.cv) return null;
+  const cv = window.cv;
+  let src, gray, eq, blurred, edged, contours, hierarchy, kernel;
+  try {
+    src = cv.matFromImageData(ctx.getImageData(0, 0, cw, ch));
+    gray = new cv.Mat(); eq = new cv.Mat(); blurred = new cv.Mat(); edged = new cv.Mat();
+    cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+    cv.equalizeHist(gray, eq); // resalta el contraste sutil entre hoja blanca y fondo claro
+    cv.GaussianBlur(eq, blurred, new cv.Size(5, 5), 0);
+
+    const med = medianOf(blurred);
+    const lower = Math.max(0, 0.66 * med);
+    const upper = Math.min(255, 1.33 * med);
+    cv.Canny(blurred, edged, lower, upper);
+    kernel = cv.Mat.ones(3, 3, cv.CV_8U);
+    cv.dilate(edged, edged, kernel, new cv.Point(-1, -1), 2);
+
+    contours = new cv.MatVector();
+    hierarchy = new cv.Mat();
+    cv.findContours(edged, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+    const minArea = cw * ch * 0.1; // ignora contornos muy chicos (ruido)
+    // ordena los contornos candidatos por área, de mayor a menor
+    const candidates = [];
+    for (let i = 0; i < contours.size(); i++) {
+      const c = contours.get(i);
+      const area = Math.abs(cv.contourArea(c));
+      if (area > minArea) candidates.push({ c, area });
+    }
+    candidates.sort((a, b) => b.area - a.area);
+
+    let result = null;
+    let fallbackPts = null;
+    for (const { c } of candidates.slice(0, 6)) {
+      const peri = cv.arcLength(c, true);
+      let found = null;
+      for (let eps = 0.01; eps <= 0.08 && !found; eps += 0.01) {
+        const approx = new cv.Mat();
+        cv.approxPolyDP(c, approx, eps * peri, true);
+        if (approx.rows === 4) {
+          const pts = [];
+          for (let i = 0; i < 4; i++) pts.push({ x: approx.data32S[i * 2], y: approx.data32S[i * 2 + 1] });
+          found = pts;
+        }
+        approx.delete();
+      }
+      if (found) { result = orderCorners(found); break; }
+      if (!fallbackPts) {
+        // ninguna aproximación dio 4 puntos limpios: usa el rectángulo rotado mínimo como respaldo
+        const rect = cv.minAreaRect(c);
+        const box = cv.RotatedRect.points(rect);
+        fallbackPts = orderCorners(box.map(p => ({ x: p.x, y: p.y })));
+      }
+    }
+    if (!result) result = fallbackPts;
+
+    for (const { c } of candidates) c.delete();
+    return result;
+  } catch (e) {
+    console.error('Detección automática falló', e);
+    return null;
+  } finally {
+    [src, gray, eq, blurred, edged, contours, hierarchy, kernel].forEach(m => { try { m && m.delete(); } catch (_) {} });
+  }
+}
+
+function orderCorners(pts) {
+  // tl: menor suma x+y; br: mayor suma; tr: menor diferencia y-x; bl: mayor diferencia
+  const bySum = [...pts].sort((a, b) => (a.x + a.y) - (b.x + b.y));
+  const byDiff = [...pts].sort((a, b) => (a.y - a.x) - (b.y - b.x));
+  return { tl: bySum[0], br: bySum[3], tr: byDiff[0], bl: byDiff[3] };
+}
+
+function renderCropOverlay() {
+  const ctx = els.cropCanvas.getContext('2d');
+  const img = state.rawImage;
+  const cw = els.cropCanvas.width, ch = els.cropCanvas.height;
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.drawImage(img, 0, 0, cw, ch);
+  const { tl, tr, br, bl } = state.corners;
+  ctx.strokeStyle = 'rgba(201,166,70,0.9)'; // dorado de marca (--dorado-claro)
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(tl.x, tl.y); ctx.lineTo(tr.x, tr.y); ctx.lineTo(br.x, br.y); ctx.lineTo(bl.x, bl.y); ctx.closePath();
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(201,166,70,0.15)';
+  ctx.fill();
+}
+
+function setupHandles() {
+  document.querySelectorAll('.handle').forEach(h => h.remove());
+  const names = ['tl', 'tr', 'br', 'bl'];
+  for (const name of names) {
+    const h = document.createElement('div');
+    h.className = 'handle';
+    h.dataset.corner = name;
+    els.cropWrap.appendChild(h);
+    positionHandle(h, name);
+    attachDrag(h, name);
+  }
+}
+function positionHandle(h, name) {
+  const p = state.corners[name];
+  h.style.left = p.x + 'px';
+  h.style.top = p.y + 'px';
+}
+function attachDrag(handle, name) {
+  function onMove(clientX, clientY) {
+    const rect = els.cropCanvas.getBoundingClientRect();
+    let x = clientX - rect.left, y = clientY - rect.top;
+    x = Math.max(0, Math.min(els.cropCanvas.width, x));
+    y = Math.max(0, Math.min(els.cropCanvas.height, y));
+    state.corners[name] = { x, y };
+    positionHandle(handle, name);
+    renderCropOverlay();
+  }
+  handle.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    const move = (ev) => onMove(ev.clientX, ev.clientY);
+    const up = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+  });
+}
+
+els.btnRetake.addEventListener('click', () => { showView('camView'); });
+
+els.btnConfirmCrop.addEventListener('click', async () => {
+  setProgress(true, 'Enderezando página...');
+  await new Promise(r => setTimeout(r, 30)); // deja pintar el spinner
+  const warped = warpPerspective(state.rawImage, state.corners, cropScale);
+  setProgress(true, 'Leyendo texto (OCR)...');
+  const ocr = await runOcr(warped);
+  state.pages.push({ imgDataUrl: warped.toDataURL('image/jpeg', 0.92), width: warped.width, height: warped.height, ocrWords: ocr });
+  renderPagesStrip();
+  setProgress(false);
+  showView('camView');
+});
+
+// ---------- Transformación de perspectiva (homografía manual) ----------
+function computeHomography(src, dst) {
+  // Resuelve la matriz 3x3 que lleva src[i] -> dst[i] para 4 puntos (DLT simplificado)
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const { x: X, y: Y } = src[i];
+    const { x: x, y: y } = dst[i];
+    A.push([X, Y, 1, 0, 0, 0, -X * x, -Y * x]); b.push(x);
+    A.push([0, 0, 0, X, Y, 1, -X * y, -Y * y]); b.push(y);
+  }
+  const h = solveLinearSystem(A, b); // 8 incógnitas
+  return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+}
+function solveLinearSystem(A, b) {
+  const n = A.length;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+    [M[col], M[pivot]] = [M[pivot], M[col]];
+    const pv = M[col][col] || 1e-12;
+    for (let c = col; c <= n; c++) M[col][c] /= pv;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let c = col; c <= n; c++) M[r][c] -= factor * M[col][c];
+    }
+  }
+  return M.map(row => row[n]);
+}
+function applyH(h, x, y) {
+  const w = h[6] * x + h[7] * y + h[8];
+  return { x: (h[0] * x + h[1] * y + h[2]) / w, y: (h[3] * x + h[4] * y + h[5]) / w };
+}
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+function warpPerspective(img, cornersOnScreen, scale) {
+  // corners vienen en coords del canvas mostrado; los pasamos a coords reales de la imagen
+  const real = {};
+  for (const k of ['tl', 'tr', 'br', 'bl']) real[k] = { x: cornersOnScreen[k].x / scale, y: cornersOnScreen[k].y / scale };
+
+  const widthTop = dist(real.tl, real.tr), widthBottom = dist(real.bl, real.br);
+  const heightLeft = dist(real.tl, real.bl), heightRight = dist(real.tr, real.br);
+  const outW = Math.round(Math.max(widthTop, widthBottom));
+  const outH = Math.round(Math.max(heightLeft, heightRight));
+
+  const srcPts = [real.tl, real.tr, real.br, real.bl];
+  const dstPts = [{ x: 0, y: 0 }, { x: outW, y: 0 }, { x: outW, y: outH }, { x: 0, y: outH }];
+  const hFwd = computeHomography(srcPts, dstPts); // src(img) -> dst(salida)
+  const hInv = computeHomography(dstPts, srcPts); // dst(salida) -> src(img), para muestreo inverso
+
+  const srcCanvas = document.createElement('canvas');
+  srcCanvas.width = img.width; srcCanvas.height = img.height;
+  srcCanvas.getContext('2d').drawImage(img, 0, 0);
+  const srcData = srcCanvas.getContext('2d').getImageData(0, 0, img.width, img.height).data;
+
+  const out = document.createElement('canvas');
+  out.width = outW; out.height = outH;
+  const outCtx = out.getContext('2d');
+  const outImgData = outCtx.createImageData(outW, outH);
+  const od = outImgData.data;
+
+  for (let y = 0; y < outH; y++) {
+    for (let x = 0; x < outW; x++) {
+      const p = applyH(hInv, x, y);
+      const sx = Math.round(p.x), sy = Math.round(p.y);
+      const di = (y * outW + x) * 4;
+      if (sx >= 0 && sx < img.width && sy >= 0 && sy < img.height) {
+        const si = (sy * img.width + sx) * 4;
+        od[di] = srcData[si]; od[di + 1] = srcData[si + 1]; od[di + 2] = srcData[si + 2]; od[di + 3] = 255;
+      } else {
+        od[di] = 255; od[di + 1] = 255; od[di + 2] = 255; od[di + 3] = 255;
+      }
+    }
+  }
+  outCtx.putImageData(outImgData, 0, 0);
+  enhanceContrast(outCtx, outW, outH);
+  return out;
+}
+
+function enhanceContrast(ctx, w, h) {
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+  // escala de grises + estiramiento simple de contraste, efecto "documento escaneado"
+  let min = 255, max = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    if (g < min) min = g; if (g > max) max = g;
+  }
+  const range = Math.max(1, max - min);
+  for (let i = 0; i < d.length; i += 4) {
+    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    let v = ((g - min) / range) * 255;
+    v = Math.min(255, Math.max(0, (v - 128) * 1.15 + 128 + 10));
+    d[i] = d[i + 1] = d[i + 2] = v;
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+// ---------- OCR ----------
+// Un solo worker de Tesseract, creado una vez y reutilizado: crearlo de nuevo en cada página
+// (como hacía Tesseract.recognize) volvía a descargar y cargar el idioma cada vez, que era
+// la causa principal de la demora.
+let tesseractWorkerPromise = null;
+function getTesseractWorker() {
+  // se crea/descarga en segundo plano, sin tapar la pantalla de la cámara con el spinner:
+  // el spinner de "Leyendo texto" solo aparece cuando se confirma una página (btnConfirmCrop)
+  if (!tesseractWorkerPromise) tesseractWorkerPromise = Tesseract.createWorker('spa');
+  return tesseractWorkerPromise;
+}
+// lo arrancamos de una vez al cargar la app (en segundo plano), para que ya esté listo
+// -o casi- cuando se confirme la primera página
+getTesseractWorker();
+
+async function runOcr(canvas) {
+  try {
+    const worker = await getTesseractWorker();
+    const { data } = await worker.recognize(canvas);
+    return (data.words || []).map(w => ({
+      text: w.text, x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1,
+    }));
+  } catch (e) {
+    console.error('OCR falló', e);
+    return [];
+  }
+}
+
+// ---------- Tira de páginas ----------
+let previewIndex = null;
+const previewOverlay = document.getElementById('pagePreviewOverlay');
+const previewImg = document.getElementById('pagePreviewImg');
+
+function renderPagesStrip() {
+  els.pagesStrip.innerHTML = '';
+  state.pages.forEach((p, i) => {
+    const thumb = document.createElement('div');
+    thumb.className = 'thumb';
+    const num = document.createElement('div');
+    num.className = 'num';
+    num.textContent = i + 1;
+    const img = document.createElement('img');
+    img.src = p.imgDataUrl;
+    thumb.appendChild(img);
+    thumb.appendChild(num);
+    thumb.addEventListener('click', () => openPagePreview(i));
+    els.pagesStrip.appendChild(thumb);
+  });
+  els.pageCount.textContent = state.pages.length + (state.pages.length === 1 ? ' página' : ' páginas');
+  els.btnFinishPdf.disabled = state.pages.length === 0;
+}
+
+function openPagePreview(i) {
+  previewIndex = i;
+  previewImg.src = state.pages[i].imgDataUrl;
+  previewOverlay.classList.add('active');
+}
+function closePagePreview() {
+  previewOverlay.classList.remove('active');
+  previewIndex = null;
+}
+document.getElementById('btnClosePreview').addEventListener('click', closePagePreview);
+document.getElementById('btnDownloadPage').addEventListener('click', () => {
+  if (previewIndex === null) return;
+  const page = state.pages[previewIndex];
+  const a = document.createElement('a');
+  a.href = page.imgDataUrl;
+  a.download = 'Pagina_' + (previewIndex + 1) + '_' + new Date().toISOString().slice(0, 10) + '.jpg';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+});
+document.getElementById('btnDeletePage').addEventListener('click', () => {
+  if (previewIndex === null) return;
+  state.pages.splice(previewIndex, 1);
+  renderPagesStrip();
+  closePagePreview();
+});
+
+// ---------- Generar PDF con capa de texto invisible (buscable) ----------
+let lastPdfBlob = null;
+els.btnFinishPdf.addEventListener('click', async () => {
+  setProgress(true, 'Generando PDF...');
+  await new Promise(r => setTimeout(r, 30));
+  const { jsPDF } = window.jspdf;
+  const first = state.pages[0];
+  const orientation = first.width > first.height ? 'l' : 'p';
+  const pdf = new jsPDF({ orientation, unit: 'pt', format: [first.width, first.height] });
+
+  state.pages.forEach((page, idx) => {
+    if (idx > 0) pdf.addPage([page.width, page.height], page.width > page.height ? 'l' : 'p');
+    pdf.addImage(page.imgDataUrl, 'JPEG', 0, 0, page.width, page.height);
+    // capa de texto invisible, palabra por palabra, en su posición real (hace el PDF buscable)
+    pdf.setTextColor(255, 255, 255);
+    pdf.setFontSize(10);
+    page.ocrWords.forEach(w => {
+      if (!w.text || !w.text.trim()) return;
+      const boxW = w.x1 - w.x0, boxH = w.y1 - w.y0;
+      if (boxW <= 0 || boxH <= 0) return;
+      try {
+        pdf.text(w.text, w.x0, w.y1, { renderingMode: 'invisible', maxWidth: boxW });
+      } catch (e) { /* ignorar palabras problemáticas */ }
+    });
+  });
+
+  lastPdfBlob = pdf.output('blob');
+  const url = URL.createObjectURL(lastPdfBlob);
+  const rc = document.getElementById('resultCanvas');
+  rc.width = first.width; rc.height = first.height;
+  const img = new Image();
+  img.onload = () => rc.getContext('2d').drawImage(img, 0, 0, first.width, first.height);
+  img.src = first.imgDataUrl;
+  setProgress(false);
+  showView('resultView');
+});
+
+els.btnDownload.addEventListener('click', () => {
+  if (!lastPdfBlob) return;
+  const fname = 'Expediente_' + new Date().toISOString().slice(0, 10) + '.pdf';
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(lastPdfBlob);
+  a.download = fname;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+});
+
+els.btnNewScan.addEventListener('click', () => {
+  state.pages = [];
+  renderPagesStrip();
+  showView('camView');
+});
+
+startCamera();

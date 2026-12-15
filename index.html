@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Escáner de Expedientes - La Unión</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --azul: #1A6FA8;
+    --dorado: #8B6914;
+    --dorado-claro: #C9A646;
+    --negro: #1A1A1A;
+    --panel: #242424;
+  }
+  html, body { height: 100%; }
+  body { font-family: -apple-system, Segoe UI, Roboto, sans-serif; background: var(--negro); color: #fff; height: 100dvh; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100dvh; }
+  header { padding: 8px 14px; background: var(--panel); border-bottom: 2px solid var(--dorado); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  header .brand { display: flex; align-items: center; gap: 8px; }
+  header .brand img { height: 32px; width: 32px; object-fit: contain; }
+  header h1 { font-size: 15px; font-weight: 600; color: #fff; line-height: 1.2; }
+  header h1 small { display: block; font-size: 10px; color: var(--dorado-claro); font-weight: 400; }
+  header .count { font-size: 13px; color: var(--dorado-claro); }
+  #stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #000; display: flex; align-items: center; justify-content: center; }
+  video, canvas { max-width: 100%; max-height: 100%; }
+  #camView, #cropView, #resultView { display: none; width: 100%; height: 100%; align-items: center; justify-content: center; position: relative; }
+  #camView.active, #cropView.active, #resultView.active { display: flex; }
+  #camCanvasWrap, #cropWrap { position: relative; }
+  #cropCanvas { touch-action: none; }
+  .handle { position: absolute; width: 26px; height: 26px; margin-left: -13px; margin-top: -13px; border-radius: 50%; background: var(--dorado-claro); border: 2px solid #fff; touch-action: none; }
+  footer { padding: 14px; background: var(--panel); border-top: 1px solid #3a3a3a; display: flex; gap: 10px; justify-content: center; }
+  button { font-size: 15px; padding: 12px 18px; border-radius: 10px; border: none; background: var(--azul); color: #fff; font-weight: 600; }
+  button.secondary { background: #3a3a3a; }
+  button.success { background: var(--dorado); color: #fff; }
+  button:disabled { opacity: 0.4; }
+  #status { position: absolute; top: 8px; left: 0; right: 0; text-align: center; font-size: 13px; color: #cde; pointer-events: none; }
+  #pagesStrip { display: flex; gap: 6px; padding: 8px; overflow-x: auto; background: var(--panel); }
+  #pagesStrip .thumb { position: relative; flex: none; }
+  #pagesStrip .thumb img { height: 60px; border-radius: 4px; border: 2px solid var(--dorado); display: block; }
+  #pagesStrip .thumb .num { position: absolute; top: -4px; left: -4px; background: var(--azul); color: #fff; font-size: 10px; font-weight: 700; border-radius: 50%; width: 16px; height: 16px; display: flex; align-items: center; justify-content: center; }
+  #pagePreviewOverlay { position: fixed; inset: 0; background: rgba(0,0,0,0.92); z-index: 80; display: none; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 16px; }
+  #pagePreviewOverlay.active { display: flex; }
+  #pagePreviewOverlay img { max-width: 100%; max-height: 70vh; border-radius: 6px; }
+  #pagePreviewOverlay .row { display: flex; gap: 10px; }
+  #fileNameRow { padding: 10px 14px; background: #181818; }
+  #fileNameRow input { width: 100%; padding: 10px; border-radius: 8px; border: none; font-size: 15px; }
+  .hint { font-size: 12px; color: #999; text-align: center; padding: 4px 10px; display: none; }
+  #progressWrap { position: absolute; inset: 0; background: rgba(0,0,0,0.85); display: none; align-items: center; justify-content: center; flex-direction: column; gap: 14px; z-index: 50; }
+  #progressWrap.active { display: flex; }
+  .spinner { width: 40px; height: 40px; border: 4px solid #333; border-top-color: var(--dorado-claro); border-radius: 50%; animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #fileInputFallback { display: none; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="brand">
+      <img src="logo.png" alt="La Unión">
+      <h1>Escáner de Expedientes<small>Consorcio Jurídico La Unión</small></h1>
+    </div>
+    <span class="count" id="pageCount">0 páginas</span>
+  </header>
+
+  <div id="stage">
+    <div id="progressWrap"><div class="spinner"></div><div id="progressText">Procesando...</div></div>
+
+    <div id="camView" class="active">
+      <div id="status">Apunta a la hoja completa y toca Capturar</div>
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="camCanvas" style="display:none"></canvas>
+    </div>
+
+    <div id="cropView">
+      <div id="cropWrap">
+        <canvas id="cropCanvas"></canvas>
+      </div>
+    </div>
+
+    <div id="resultView">
+      <canvas id="resultCanvas"></canvas>
+    </div>
+  </div>
+
+  <div class="hint" id="hintLine">Arrastra las 4 esquinas amarillas para que coincidan con los bordes de la hoja</div>
+
+  <div id="pagesStrip"></div>
+
+  <div id="pagePreviewOverlay">
+    <img id="pagePreviewImg" alt="Página">
+    <div class="row">
+      <button class="secondary" id="btnClosePreview">Cerrar</button>
+      <button class="success" id="btnDownloadPage">⬇️ Descargar página</button>
+      <button id="btnDeletePage" style="background:#c0392b">🗑️ Eliminar página</button>
+    </div>
+  </div>
+
+  <footer id="footerCam">
+    <input type="file" id="fileInputFallback" accept="image/*" capture="environment">
+    <button class="secondary" id="btnPickFile">Elegir foto</button>
+    <button id="btnCapture">📸 Capturar</button>
+    <button class="success" id="btnFinishPdf" disabled>Generar PDF</button>
+  </footer>
+
+  <footer id="footerCrop" style="display:none">
+    <button class="secondary" id="btnRetake">Repetir foto</button>
+    <button id="btnConfirmCrop">Usar esta página</button>
+  </footer>
+
+  <footer id="footerResult" style="display:none">
+    <button class="secondary" id="btnNewScan">Nuevo escaneo</button>
+    <button class="success" id="btnDownload">⬇️ Descargar PDF</button>
+  </footer>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.0.4/tesseract.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
