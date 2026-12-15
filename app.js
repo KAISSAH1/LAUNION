@@ -316,12 +316,25 @@ els.btnConfirmCrop.addEventListener('click', async () => {
   setProgress(true, 'Enderezando página...');
   await new Promise(r => setTimeout(r, 30)); // deja pintar el spinner
   const warped = warpPerspective(state.rawImage, state.corners, cropScale);
-  setProgress(true, 'Leyendo texto (OCR)...');
-  const ocr = await runOcr(warped);
-  state.pages.push({ imgDataUrl: warped.toDataURL('image/jpeg', 0.92), width: warped.width, height: warped.height, ocrWords: ocr });
+
+  // el enderezado es rápido y se espera; el OCR, en cambio, se dispara en segundo plano
+  // (como hacen CamScanner y similares) para no obligar a esperar antes de la siguiente foto
+  const page = {
+    imgDataUrl: warped.toDataURL('image/jpeg', 0.92),
+    width: warped.width, height: warped.height,
+    ocrWords: [], ocrPending: true,
+  };
+  state.pages.push(page);
+  const pageIndex = state.pages.length - 1;
   renderPagesStrip();
   setProgress(false);
-  showView('camView');
+  showView('camView'); // ya puede tomar la siguiente foto sin esperar el OCR
+
+  page.ocrPromise = runOcr(warped).then(words => {
+    page.ocrWords = words;
+    page.ocrPending = false;
+    renderPagesStrip(); // actualiza el aviso de "procesando" en la miniatura
+  });
 });
 
 // ---------- Transformación de perspectiva (homografía manual) ----------
@@ -494,6 +507,13 @@ function renderPagesStrip() {
     img.src = p.imgDataUrl;
     thumb.appendChild(img);
     thumb.appendChild(num);
+    if (p.ocrPending) {
+      const badge = document.createElement('div');
+      badge.textContent = '⏳';
+      badge.title = 'Leyendo texto en segundo plano...';
+      badge.style.cssText = 'position:absolute;bottom:-4px;right:-4px;background:var(--azul);border-radius:50%;width:16px;height:16px;display:flex;align-items:center;justify-content:center;font-size:10px;';
+      thumb.appendChild(badge);
+    }
     thumb.addEventListener('click', () => openPagePreview(i));
     els.pagesStrip.appendChild(thumb);
   });
@@ -511,9 +531,14 @@ function closePagePreview() {
   previewIndex = null;
 }
 document.getElementById('btnClosePreview').addEventListener('click', closePagePreview);
-document.getElementById('btnDownloadPage').addEventListener('click', () => {
+document.getElementById('btnDownloadPage').addEventListener('click', async () => {
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
+  if (page.ocrPending) {
+    setProgress(true, 'Terminando de leer el texto de esta página...');
+    await page.ocrPromise;
+    setProgress(false);
+  }
   const blob = buildSinglePagePdf(page);
   const guessed = suggestFilename(page.ocrWords, page.height);
   const fname = (sanitizeFilename(guessed) || ('Pagina-' + (previewIndex + 1))) + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
@@ -600,6 +625,11 @@ function sanitizeFilename(text) {
 // ---------- Generar PDF con capa de texto invisible (buscable) ----------
 let lastPdfBlob = null;
 els.btnFinishPdf.addEventListener('click', async () => {
+  const pending = state.pages.filter(p => p.ocrPending);
+  if (pending.length) {
+    setProgress(true, 'Terminando de leer el texto de ' + pending.length + ' página(s)...');
+    await Promise.all(pending.map(p => p.ocrPromise));
+  }
   setProgress(true, 'Generando PDF...');
   await new Promise(r => setTimeout(r, 30));
   const { jsPDF } = window.jspdf;
