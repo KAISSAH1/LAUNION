@@ -477,7 +477,7 @@ function binarizeForSpeed(ctx, w, h) {
 function runOcr(canvas) {
   // el OCR no necesita la resolución completa: leer sobre una copia más chica es mucho
   // más rápido, y luego se reescalan las posiciones de las palabras a la imagen real
-  const OCR_MAX_WIDTH = 900;
+  const OCR_MAX_WIDTH = 750;
   const scale = Math.min(1, OCR_MAX_WIDTH / canvas.width);
   const ocrCanvas = document.createElement('canvas');
   ocrCanvas.width = Math.round(canvas.width * scale);
