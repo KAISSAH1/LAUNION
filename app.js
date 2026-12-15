@@ -553,12 +553,27 @@ function suggestFilename(words, pageHeight) {
   const headerLimit = pageHeight ? pageHeight * 0.18 : 0;
   const candidateLines = lines.filter(l => l.y >= headerLimit);
   const searchLines = candidateLines.length ? candidateLines : lines; // si todo cayó en el membrete, igual intenta
-  for (const line of searchLines) {
-    const text = line.items.sort((a, b) => a.x0 - b.x0).map(w => w.text).join(' ').trim();
-    const letters = (text.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length;
-    if (letters >= 3) return sanitizeFilename(text);
+
+  const lineTexts = searchLines.map(line => ({
+    y: line.y,
+    text: line.items.sort((a, b) => a.x0 - b.x0).map(w => w.text).join(' ').trim(),
+  })).filter(l => (l.text.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || []).length >= 3);
+  if (!lineTexts.length) return '';
+
+  // el título de un memorial/carta suele ir en mayúsculas, corto, y cerca del inicio del
+  // cuerpo (no la primera línea del párrafo); se busca esa línea en vez de tomar la primera
+  const titleZoneLimit = pageHeight ? pageHeight * 0.42 : Infinity;
+  for (const l of lineTexts) {
+    if (l.y > titleZoneLimit) break;
+    const letters = l.text.match(/[A-Za-zÁÉÍÓÚÑáéíóúñ]/g) || [];
+    const upper = l.text.match(/[A-ZÁÉÍÓÚÑ]/g) || [];
+    const wordCount = l.text.split(/\s+/).length;
+    const isMostlyCaps = letters.length >= 4 && upper.length / letters.length > 0.7;
+    const isTitleShaped = isMostlyCaps && wordCount <= 10;
+    if (isTitleShaped) return sanitizeFilename(l.text);
   }
-  return '';
+  // si no hay una línea con forma de título, usa la primera línea con texto real como antes
+  return sanitizeFilename(lineTexts[0].text);
 }
 
 function sanitizeFilename(text) {
