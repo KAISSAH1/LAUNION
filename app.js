@@ -442,9 +442,22 @@ getTesseractWorker();
 async function runOcr(canvas) {
   try {
     const worker = await getTesseractWorker();
-    const { data } = await worker.recognize(canvas);
+    // el OCR no necesita la resolución completa: leer sobre una copia más chica es mucho
+    // más rápido, y luego se reescalan las posiciones de las palabras a la imagen real
+    const OCR_MAX_WIDTH = 1600;
+    const scale = Math.min(1, OCR_MAX_WIDTH / canvas.width);
+    let ocrCanvas = canvas;
+    if (scale < 1) {
+      ocrCanvas = document.createElement('canvas');
+      ocrCanvas.width = Math.round(canvas.width * scale);
+      ocrCanvas.height = Math.round(canvas.height * scale);
+      ocrCanvas.getContext('2d').drawImage(canvas, 0, 0, ocrCanvas.width, ocrCanvas.height);
+    }
+    const { data } = await worker.recognize(ocrCanvas);
+    const inv = 1 / scale;
     return (data.words || []).map(w => ({
-      text: w.text, x0: w.bbox.x0, y0: w.bbox.y0, x1: w.bbox.x1, y1: w.bbox.y1,
+      text: w.text,
+      x0: w.bbox.x0 * inv, y0: w.bbox.y0 * inv, x1: w.bbox.x1 * inv, y1: w.bbox.y1 * inv,
     }));
   } catch (e) {
     console.error('OCR falló', e);
