@@ -400,14 +400,29 @@ function warpPerspective(img, cornersOnScreen, scale) {
   const outImgData = outCtx.createImageData(outW, outH);
   const od = outImgData.data;
 
+  const sw = img.width, sh = img.height;
+  function sampleBilinear(x, y, channel) {
+    // muestreo con interpolación bilineal (en vez de redondear al pixel más cercano):
+    // evita que el enderezado salga borroso/con bloques, sobre todo donde la hoja se estira
+    const x0 = Math.floor(x), y0 = Math.floor(y);
+    const x1 = Math.min(x0 + 1, sw - 1), y1 = Math.min(y0 + 1, sh - 1);
+    const fx = x - x0, fy = y - y0;
+    const i00 = (y0 * sw + x0) * 4 + channel, i10 = (y0 * sw + x1) * 4 + channel;
+    const i01 = (y1 * sw + x0) * 4 + channel, i11 = (y1 * sw + x1) * 4 + channel;
+    const top = srcData[i00] * (1 - fx) + srcData[i10] * fx;
+    const bot = srcData[i01] * (1 - fx) + srcData[i11] * fx;
+    return top * (1 - fy) + bot * fy;
+  }
+
   for (let y = 0; y < outH; y++) {
     for (let x = 0; x < outW; x++) {
       const p = applyH(hInv, x, y);
-      const sx = Math.round(p.x), sy = Math.round(p.y);
       const di = (y * outW + x) * 4;
-      if (sx >= 0 && sx < img.width && sy >= 0 && sy < img.height) {
-        const si = (sy * img.width + sx) * 4;
-        od[di] = srcData[si]; od[di + 1] = srcData[si + 1]; od[di + 2] = srcData[si + 2]; od[di + 3] = 255;
+      if (p.x >= 0 && p.x <= sw - 1 && p.y >= 0 && p.y <= sh - 1) {
+        od[di] = sampleBilinear(p.x, p.y, 0);
+        od[di + 1] = sampleBilinear(p.x, p.y, 1);
+        od[di + 2] = sampleBilinear(p.x, p.y, 2);
+        od[di + 3] = 255;
       } else {
         od[di] = 255; od[di + 1] = 255; od[di + 2] = 255; od[di + 3] = 255;
       }
@@ -421,16 +436,39 @@ function warpPerspective(img, cornersOnScreen, scale) {
 function enhanceContrast(ctx, w, h) {
   const imgData = ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
-  // escala de grises + estiramiento simple de contraste, efecto "documento escaneado"
-  let min = 255, max = 0;
-  for (let i = 0; i < d.length; i += 4) {
-    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    if (g < min) min = g; if (g > max) max = g;
+  const n = w * h;
+  const gray = new Float32Array(n);
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    gray[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
   }
-  const range = Math.max(1, max - min);
-  for (let i = 0; i < d.length; i += 4) {
-    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
-    let v = ((g - min) / range) * 255;
+
+  // mapa de iluminación local: una versión muy reducida (y por lo tanto "desenfocada") de
+  // la imagen en grises sirve como estimado del fondo/sombra en cada zona de la hoja
+  const mapW = Math.max(8, Math.round(w / 24)), mapH = Math.max(8, Math.round(h / 24));
+  const small = document.createElement('canvas');
+  small.width = mapW; small.height = mapH;
+  const smallCtx = small.getContext('2d');
+  smallCtx.drawImage(ctx.canvas, 0, 0, mapW, mapH);
+  const bigMap = document.createElement('canvas');
+  bigMap.width = w; bigMap.height = h;
+  const bigCtx = bigMap.getContext('2d');
+  bigCtx.imageSmoothingEnabled = true;
+  bigCtx.drawImage(small, 0, 0, w, h); // al re-agrandar, el navegador la suaviza (actúa como desenfoque)
+  const mapData = bigCtx.getImageData(0, 0, w, h).data;
+
+  // cada pixel se compara contra el fondo local (no uno global), así una sombra en una
+  // esquina no deja esa zona más oscura que el resto: se "aplana" la iluminación
+  let gMax = 0;
+  const flattened = new Float32Array(n);
+  for (let i = 0, p = 0; i < mapData.length; i += 4, p++) {
+    const bg = 0.299 * mapData[i] + 0.587 * mapData[i + 1] + 0.114 * mapData[i + 2];
+    const v = (gray[p] / Math.max(bg, 10)) * 200; // normaliza contra el fondo local
+    flattened[p] = v;
+    if (v > gMax) gMax = v;
+  }
+  const scaleUp = gMax > 0 ? 255 / gMax : 1;
+  for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+    let v = flattened[p] * scaleUp;
     v = Math.min(255, Math.max(0, (v - 128) * 1.15 + 128 + 10));
     d[i] = d[i + 1] = d[i + 2] = v;
   }
