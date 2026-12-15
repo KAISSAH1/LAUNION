@@ -545,7 +545,7 @@ function openPagePreview(i) {
   previewIndex = i;
   previewImg.src = state.pages[i].imgDataUrl;
   previewOverlay.classList.add('active');
-  document.getElementById('btnSharePage').style.display = canShareFiles ? 'inline-block' : 'none';
+  document.getElementById('btnSharePage').style.display = 'inline-block';
 }
 function closePagePreview() {
   previewOverlay.classList.remove('active');
@@ -555,12 +555,19 @@ document.getElementById('btnClosePreview').addEventListener('click', closePagePr
 // ---------- Compartir (menú nativo de Android, lista OneDrive como destino) ----------
 // Compartir un PDF con el share sheet del sistema deja al usuario elegir OneDrive directo,
 // cosa que el selector de "dónde guardar" de varios navegadores de Android no permite.
-const canShareFiles = !!(navigator.canShare && navigator.share);
 function trySharePdf(blob, fname) {
-  if (!canShareFiles) return false;
+  if (!navigator.share) {
+    alert('Este navegador no tiene la función de Compartir archivos. Use "Descargar PDF" y súbalo a mano desde la app de OneDrive.');
+    return false;
+  }
   const file = new File([blob], fname, { type: 'application/pdf' });
-  if (!navigator.canShare({ files: [file] })) return false;
-  navigator.share({ files: [file], title: fname }).catch(() => {}); // el usuario puede cancelar, no es error
+  if (navigator.canShare && !navigator.canShare({ files: [file] })) {
+    alert('Este navegador no puede compartir archivos PDF directamente. Use "Descargar PDF" y súbalo a mano desde la app de OneDrive.');
+    return false;
+  }
+  navigator.share({ files: [file], title: fname }).catch((e) => {
+    if (e && e.name !== 'AbortError') alert('No se pudo abrir el menú de compartir: ' + e.message);
+  });
   return true;
 }
 
@@ -707,7 +714,7 @@ els.btnFinishPdf.addEventListener('click', async () => {
   const dateStr = new Date().toISOString().slice(0, 10);
   const guessed = suggestFilename(first.ocrWords, first.height);
   document.getElementById('fileNameInput').value = (guessed || 'Expediente') + '-' + dateStr;
-  document.getElementById('btnSharePdf').style.display = canShareFiles ? 'inline-block' : 'none';
+  document.getElementById('btnSharePdf').style.display = 'inline-block';
 
   setProgress(false);
   showView('resultView');
