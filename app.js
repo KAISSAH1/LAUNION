@@ -489,13 +489,32 @@ document.getElementById('btnClosePreview').addEventListener('click', closePagePr
 document.getElementById('btnDownloadPage').addEventListener('click', () => {
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
+  const blob = buildSinglePagePdf(page);
+  const guessed = suggestFilename(page.ocrWords);
+  const fname = (sanitizeFilename(guessed) || ('Pagina-' + (previewIndex + 1))) + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
   const a = document.createElement('a');
-  a.href = page.imgDataUrl;
-  a.download = 'Pagina_' + (previewIndex + 1) + '_' + new Date().toISOString().slice(0, 10) + '.jpg';
+  a.href = URL.createObjectURL(blob);
+  a.download = fname;
   document.body.appendChild(a);
   a.click();
   a.remove();
 });
+
+function buildSinglePagePdf(page) {
+  const { jsPDF } = window.jspdf;
+  const orientation = page.width > page.height ? 'l' : 'p';
+  const pdf = new jsPDF({ orientation, unit: 'pt', format: [page.width, page.height] });
+  pdf.addImage(page.imgDataUrl, 'JPEG', 0, 0, page.width, page.height);
+  pdf.setTextColor(255, 255, 255);
+  pdf.setFontSize(10);
+  page.ocrWords.forEach(w => {
+    if (!w.text || !w.text.trim()) return;
+    const boxW = w.x1 - w.x0, boxH = w.y1 - w.y0;
+    if (boxW <= 0 || boxH <= 0) return;
+    try { pdf.text(w.text, w.x0, w.y1, { renderingMode: 'invisible', maxWidth: boxW }); } catch (e) {}
+  });
+  return pdf.output('blob');
+}
 document.getElementById('btnDeletePage').addEventListener('click', () => {
   if (previewIndex === null) return;
   state.pages.splice(previewIndex, 1);
