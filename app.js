@@ -438,19 +438,23 @@ function enhanceContrast(ctx, w, h) {
 }
 
 // ---------- OCR ----------
-// Un solo worker de Tesseract, creado una vez y reutilizado: crearlo de nuevo en cada página
-// (como hacía Tesseract.recognize) volvía a descargar y cargar el idioma cada vez, que era
-// la causa principal de la demora.
-let tesseractWorkerPromise = null;
-function getTesseractWorker() {
-  // se crea/descarga en segundo plano, sin tapar la pantalla de la cámara con el spinner:
-  // el spinner de "Leyendo texto" solo aparece cuando se confirma una página (btnConfirmCrop)
-  if (!tesseractWorkerPromise) tesseractWorkerPromise = Tesseract.createWorker('spa');
-  return tesseractWorkerPromise;
+// Un grupo de workers de Tesseract (no solo uno), creados una vez y reutilizados: así, si se
+// escanean varias páginas seguidas, se leen dos a la vez en vez de hacer fila una por una.
+const OCR_POOL_SIZE = 2;
+let ocrPool = null;
+function getOcrPool() {
+  if (!ocrPool) {
+    ocrPool = Array.from({ length: OCR_POOL_SIZE }, () => ({
+      workerPromise: Tesseract.createWorker('spa'),
+      queue: Promise.resolve(), // encadena los trabajos asignados a este worker
+    }));
+  }
+  return ocrPool;
 }
-// lo arrancamos de una vez al cargar la app (en segundo plano), para que ya esté listo
+// se arrancan de una vez al cargar la app (en segundo plano), para que ya estén listos
 // -o casi- cuando se confirme la primera página
-getTesseractWorker();
+getOcrPool();
+let nextOcrSlot = 0;
 
 function binarizeForSpeed(ctx, w, h) {
   const imgData = ctx.getImageData(0, 0, w, h);
@@ -465,29 +469,40 @@ function binarizeForSpeed(ctx, w, h) {
   ctx.putImageData(imgData, 0, 0);
 }
 
-async function runOcr(canvas) {
-  try {
-    const worker = await getTesseractWorker();
-    // el OCR no necesita la resolución completa: leer sobre una copia más chica es mucho
-    // más rápido, y luego se reescalan las posiciones de las palabras a la imagen real
-    const OCR_MAX_WIDTH = 1100;
-    const scale = Math.min(1, OCR_MAX_WIDTH / canvas.width);
-    const ocrCanvas = document.createElement('canvas');
-    ocrCanvas.width = Math.round(canvas.width * scale);
-    ocrCanvas.height = Math.round(canvas.height * scale);
-    const ocrCtx = ocrCanvas.getContext('2d');
-    ocrCtx.drawImage(canvas, 0, 0, ocrCanvas.width, ocrCanvas.height);
-    binarizeForSpeed(ocrCtx, ocrCanvas.width, ocrCanvas.height); // blanco/negro puro: Tesseract lee mas rapido
-    const { data } = await worker.recognize(ocrCanvas);
-    const inv = 1 / scale;
-    return (data.words || []).map(w => ({
-      text: w.text,
-      x0: w.bbox.x0 * inv, y0: w.bbox.y0 * inv, x1: w.bbox.x1 * inv, y1: w.bbox.y1 * inv,
-    }));
-  } catch (e) {
-    console.error('OCR falló', e);
-    return [];
-  }
+function runOcr(canvas) {
+  // el OCR no necesita la resolución completa: leer sobre una copia más chica es mucho
+  // más rápido, y luego se reescalan las posiciones de las palabras a la imagen real
+  const OCR_MAX_WIDTH = 1100;
+  const scale = Math.min(1, OCR_MAX_WIDTH / canvas.width);
+  const ocrCanvas = document.createElement('canvas');
+  ocrCanvas.width = Math.round(canvas.width * scale);
+  ocrCanvas.height = Math.round(canvas.height * scale);
+  const ocrCtx = ocrCanvas.getContext('2d');
+  ocrCtx.drawImage(canvas, 0, 0, ocrCanvas.width, ocrCanvas.height);
+  binarizeForSpeed(ocrCtx, ocrCanvas.width, ocrCanvas.height); // blanco/negro puro: Tesseract lee mas rapido
+
+  // reparte el trabajo entre los workers del grupo (round-robin), así dos páginas se
+  // pueden leer al mismo tiempo en vez de ponerse en una sola fila
+  const pool = getOcrPool();
+  const slot = pool[nextOcrSlot];
+  nextOcrSlot = (nextOcrSlot + 1) % pool.length;
+
+  const job = slot.queue.then(async () => {
+    try {
+      const worker = await slot.workerPromise;
+      const { data } = await worker.recognize(ocrCanvas);
+      const inv = 1 / scale;
+      return (data.words || []).map(w => ({
+        text: w.text,
+        x0: w.bbox.x0 * inv, y0: w.bbox.y0 * inv, x1: w.bbox.x1 * inv, y1: w.bbox.y1 * inv,
+      }));
+    } catch (e) {
+      console.error('OCR falló', e);
+      return [];
+    }
+  });
+  slot.queue = job.catch(() => {}); // mantiene la fila de este worker viva aunque algo falle
+  return job;
 }
 
 // ---------- Tira de páginas ----------
