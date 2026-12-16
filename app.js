@@ -4,8 +4,11 @@
 
 const state = {
   stream: null,
-  pages: [], // { imgDataUrl, width, height, ocrWords: [{text,x0,y0,x1,y1}] }
-  corners: null, // {tl,tr,br,bl} en coords de la imagen capturada
+  // cada página solo guarda la foto cruda + las esquinas elegidas; el enderezado, la
+  // corrección de iluminación y el OCR se hacen recién al pedir una vista previa o el PDF
+  // final (así el celular no se queda esperando entre foto y foto)
+  pages: [], // { img, realCorners: {tl,tr,br,bl}, thumbDataUrl, processed: {imgDataUrl,width,height,ocrWords}|null, processing: Promise|null }
+  corners: null, // {tl,tr,br,bl} en coords del canvas de recorte (pantalla)
   rawImage: null, // ImageBitmap/Image de la captura actual
 };
 
@@ -312,29 +315,22 @@ function attachDrag(handle, name) {
 
 els.btnRetake.addEventListener('click', () => { showView('camView'); });
 
-els.btnConfirmCrop.addEventListener('click', async () => {
-  setProgress(true, 'Enderezando página...');
-  await new Promise(r => setTimeout(r, 30)); // deja pintar el spinner
-  const warped = warpPerspective(state.rawImage, state.corners, cropScale);
-
-  // el enderezado es rápido y se espera; el OCR, en cambio, se dispara en segundo plano
-  // (como hacen CamScanner y similares) para no obligar a esperar antes de la siguiente foto
+els.btnConfirmCrop.addEventListener('click', () => {
+  // esquinas convertidas a coordenadas reales de la foto cruda (sin el escalado de pantalla)
+  const realCorners = {};
+  for (const k of ['tl', 'tr', 'br', 'bl']) {
+    realCorners[k] = { x: state.corners[k].x / cropScale, y: state.corners[k].y / cropScale };
+  }
   const page = {
-    imgDataUrl: warped.toDataURL('image/jpeg', 0.92),
-    width: warped.width, height: warped.height,
-    ocrWords: [], ocrPending: true,
+    img: state.rawImage,
+    realCorners,
+    thumbDataUrl: makeQuickThumb(state.rawImage, realCorners),
+    processed: null, // se llena recién al abrir la vista previa o generar el PDF
+    processing: null,
   };
   state.pages.push(page);
-  const pageIndex = state.pages.length - 1;
   renderPagesStrip();
-  setProgress(false);
-  showView('camView'); // ya puede tomar la siguiente foto sin esperar el OCR
-
-  page.ocrPromise = runOcr(warped).then(words => {
-    page.ocrWords = words;
-    page.ocrPending = false;
-    renderPagesStrip(); // actualiza el aviso de "procesando" en la miniatura
-  });
+  showView('camView'); // listo para la siguiente foto al toque, sin esperar enderezado ni OCR
 });
 
 // ---------- Transformación de perspectiva (homografía manual) ----------
@@ -462,7 +458,11 @@ function enhanceContrast(ctx, w, h) {
   const flattened = new Float32Array(n);
   for (let i = 0, p = 0; i < mapData.length; i += 4, p++) {
     const bg = 0.299 * mapData[i] + 0.587 * mapData[i + 1] + 0.114 * mapData[i + 2];
-    const v = (gray[p] / Math.max(bg, 10)) * 200; // normaliza contra el fondo local
+    // el piso de 40 (antes 10) evita que una zona muy oscura (sombra fuerte, borde de la
+    // mesa colado en el recorte) produzca una división casi por cero: ese único pixel
+    // disparaba el máximo global y oscurecía TODA la página al reescalar contra él
+    let v = (gray[p] / Math.max(bg, 40)) * 200; // normaliza contra el fondo local
+    v = Math.min(v, 260); // límite de seguridad: una hoja normal no pasa de ahí
     flattened[p] = v;
     if (v > gMax) gMax = v;
   }
@@ -473,6 +473,46 @@ function enhanceContrast(ctx, w, h) {
     d[i] = d[i + 1] = d[i + 2] = v;
   }
   ctx.putImageData(imgData, 0, 0);
+}
+
+// ---------- Vista previa rápida (miniatura) ----------
+// Reutiliza warpPerspective pero sobre una copia chica de la foto: el doble bucle de
+// muestreo y la corrección de iluminación pesan según la resolución, así que en una
+// imagen reducida salen casi al instante — perfecto para la tira de páginas.
+function makeQuickThumb(img, realCorners) {
+  const THUMB_TARGET_W = 260;
+  const f = Math.min(1, THUMB_TARGET_W / img.width);
+  const smallW = Math.max(1, Math.round(img.width * f));
+  const smallH = Math.max(1, Math.round(img.height * f));
+  const smallCanvas = document.createElement('canvas');
+  smallCanvas.width = smallW; smallCanvas.height = smallH;
+  smallCanvas.getContext('2d').drawImage(img, 0, 0, smallW, smallH);
+  const scaledCorners = {};
+  for (const k of ['tl', 'tr', 'br', 'bl']) {
+    scaledCorners[k] = { x: realCorners[k].x * f, y: realCorners[k].y * f };
+  }
+  return warpPerspective(smallCanvas, scaledCorners, 1).toDataURL('image/jpeg', 0.7);
+}
+
+// ---------- Procesamiento completo bajo demanda ----------
+// El enderezado a resolución real + la corrección de iluminación + el OCR recién se hacen
+// la primera vez que hacen falta (vista previa de una página o el PDF final); el resultado
+// se guarda en la página para no repetir el trabajo si se vuelve a pedir.
+function ensureProcessed(page) {
+  if (page.processed) return Promise.resolve(page.processed);
+  if (page.processing) return page.processing;
+  page.processing = (async () => {
+    const warped = warpPerspective(page.img, page.realCorners, 1);
+    const ocrWords = await runOcr(warped);
+    const result = {
+      imgDataUrl: warped.toDataURL('image/jpeg', 0.92),
+      width: warped.width, height: warped.height,
+      ocrWords,
+    };
+    page.processed = result;
+    return result;
+  })();
+  return page.processing;
 }
 
 // ---------- OCR ----------
@@ -562,16 +602,9 @@ function renderPagesStrip() {
     num.className = 'num';
     num.textContent = i + 1;
     const img = document.createElement('img');
-    img.src = p.imgDataUrl;
+    img.src = p.thumbDataUrl;
     thumb.appendChild(img);
     thumb.appendChild(num);
-    if (p.ocrPending) {
-      const badge = document.createElement('div');
-      badge.textContent = '⏳';
-      badge.title = 'Leyendo texto en segundo plano...';
-      badge.style.cssText = 'position:absolute;bottom:-4px;right:-4px;background:var(--azul);border-radius:50%;width:16px;height:16px;display:flex;align-items:center;justify-content:center;font-size:10px;';
-      thumb.appendChild(badge);
-    }
     thumb.addEventListener('click', () => openPagePreview(i));
     els.pagesStrip.appendChild(thumb);
   });
@@ -581,7 +614,7 @@ function renderPagesStrip() {
 
 function openPagePreview(i) {
   previewIndex = i;
-  previewImg.src = state.pages[i].imgDataUrl;
+  previewImg.src = state.pages[i].thumbDataUrl; // vista rápida; compartir/descargar usan la versión a resolución real
   previewOverlay.classList.add('active');
   document.getElementById('btnSharePage').style.display = 'inline-block';
 }
@@ -612,9 +645,11 @@ function trySharePdf(blob, fname) {
 document.getElementById('btnSharePage').addEventListener('click', async () => {
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
-  if (page.ocrPending) { setProgress(true, 'Terminando de leer el texto...'); await page.ocrPromise; setProgress(false); }
-  const blob = buildSinglePagePdf(page);
-  const guessed = suggestFilename(page.ocrWords, page.height);
+  setProgress(true, 'Procesando página...');
+  const result = await ensureProcessed(page);
+  setProgress(false);
+  const blob = buildSinglePagePdf(result);
+  const guessed = suggestFilename(result.ocrWords, result.height);
   const fname = (sanitizeFilename(guessed) || ('Pagina-' + (previewIndex + 1))) + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
   trySharePdf(blob, fname);
 });
@@ -622,13 +657,11 @@ document.getElementById('btnSharePage').addEventListener('click', async () => {
 document.getElementById('btnDownloadPage').addEventListener('click', async () => {
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
-  if (page.ocrPending) {
-    setProgress(true, 'Terminando de leer el texto de esta página...');
-    await page.ocrPromise;
-    setProgress(false);
-  }
-  const blob = buildSinglePagePdf(page);
-  const guessed = suggestFilename(page.ocrWords, page.height);
+  setProgress(true, 'Procesando página...');
+  const result = await ensureProcessed(page);
+  setProgress(false);
+  const blob = buildSinglePagePdf(result);
+  const guessed = suggestFilename(result.ocrWords, result.height);
   const fname = (sanitizeFilename(guessed) || ('Pagina-' + (previewIndex + 1))) + '-' + new Date().toISOString().slice(0, 10) + '.pdf';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
@@ -713,25 +746,32 @@ function sanitizeFilename(text) {
 // ---------- Generar PDF con capa de texto invisible (buscable) ----------
 let lastPdfBlob = null;
 els.btnFinishPdf.addEventListener('click', async () => {
-  const pending = state.pages.filter(p => p.ocrPending);
-  if (pending.length) {
-    setProgress(true, 'Terminando de leer el texto de ' + pending.length + ' página(s)...');
-    await Promise.all(pending.map(p => p.ocrPromise));
-  }
+  const total = state.pages.length;
+  let done = 0;
+  setProgress(true, 'Procesando 0 de ' + total + ' página(s)...');
+  // enderezado + corrección de iluminación + OCR de cada página, recién ahora: todas se
+  // lanzan de una vez para que los 2 lectores OCR trabajen en paralelo, como antes
+  await Promise.all(state.pages.map(p => ensureProcessed(p).then(r => {
+    done++;
+    setProgress(true, 'Procesando ' + done + ' de ' + total + ' página(s)...');
+    return r;
+  })));
+
   setProgress(true, 'Generando PDF...');
   await new Promise(r => setTimeout(r, 30));
   const { jsPDF } = window.jspdf;
-  const first = state.pages[0];
+  const first = state.pages[0].processed;
   const orientation = first.width > first.height ? 'l' : 'p';
   const pdf = new jsPDF({ orientation, unit: 'pt', format: [first.width, first.height] });
 
   state.pages.forEach((page, idx) => {
-    if (idx > 0) pdf.addPage([page.width, page.height], page.width > page.height ? 'l' : 'p');
-    pdf.addImage(page.imgDataUrl, 'JPEG', 0, 0, page.width, page.height);
+    const result = page.processed;
+    if (idx > 0) pdf.addPage([result.width, result.height], result.width > result.height ? 'l' : 'p');
+    pdf.addImage(result.imgDataUrl, 'JPEG', 0, 0, result.width, result.height);
     // capa de texto invisible, palabra por palabra, en su posición real (hace el PDF buscable)
     pdf.setTextColor(255, 255, 255);
     pdf.setFontSize(10);
-    page.ocrWords.forEach(w => {
+    result.ocrWords.forEach(w => {
       if (!w.text || !w.text.trim()) return;
       const boxW = w.x1 - w.x0, boxH = w.y1 - w.y0;
       if (boxW <= 0 || boxH <= 0) return;
@@ -742,7 +782,6 @@ els.btnFinishPdf.addEventListener('click', async () => {
   });
 
   lastPdfBlob = pdf.output('blob');
-  const url = URL.createObjectURL(lastPdfBlob);
   const rc = document.getElementById('resultCanvas');
   rc.width = first.width; rc.height = first.height;
   const img = new Image();
