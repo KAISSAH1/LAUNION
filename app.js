@@ -641,7 +641,7 @@ function trySharePdf(blob, fname) {
   // navegador y la página no tiene forma de saberlo. El aviso confirma la entrega, que es
   // lo que antes no se veía (la pantalla solo volvía atrás sin ningún mensaje).
   navigator.share({ files: [file], title: fname }).then(() => {
-    showToast('Enviado a OneDrive ✓');
+    showToast('Enviado a OneDrive');
   }).catch((e) => {
     if (e && e.name !== 'AbortError') alert('No se pudo abrir el menú de compartir: ' + e.message);
   });
