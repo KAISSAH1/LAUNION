@@ -616,6 +616,16 @@ document.getElementById('btnClosePreview').addEventListener('click', closePagePr
 // ---------- Compartir (menú nativo de Android, lista OneDrive como destino) ----------
 // Compartir un PDF con el share sheet del sistema deja al usuario elegir OneDrive directo,
 // cosa que el selector de "dónde guardar" de varios navegadores de Android no permite.
+// ---------- Aviso flotante (toast) ----------
+let toastTimer = null;
+function showToast(text) {
+  const el = document.getElementById('toast');
+  document.getElementById('toastText').textContent = text;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
 function trySharePdf(blob, fname) {
   if (!navigator.share) {
     alert('Este navegador no tiene la función de Compartir archivos. Use "Descargar PDF" y súbalo a mano desde la app de OneDrive.');
@@ -626,7 +636,13 @@ function trySharePdf(blob, fname) {
     alert('Este navegador no puede compartir archivos PDF directamente. Use "Descargar PDF" y súbalo a mano desde la app de OneDrive.');
     return false;
   }
-  navigator.share({ files: [file], title: fname }).catch((e) => {
+  // navigator.share() se resuelve cuando Android entrega el archivo a la app elegida (p. ej.
+  // OneDrive), no cuando esa app termina de subirlo a la nube: eso ya pasa fuera del
+  // navegador y la página no tiene forma de saberlo. El aviso confirma la entrega, que es
+  // lo que antes no se veía (la pantalla solo volvía atrás sin ningún mensaje).
+  navigator.share({ files: [file], title: fname }).then(() => {
+    showToast('Enviado a OneDrive ✓');
+  }).catch((e) => {
     if (e && e.name !== 'AbortError') alert('No se pudo abrir el menú de compartir: ' + e.message);
   });
   return true;
