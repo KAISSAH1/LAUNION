@@ -840,3 +840,9 @@ els.btnNewScan.addEventListener('click', () => {
 });
 
 startCamera();
+
+// el service worker es lo que hace que Android/Chrome instalen esto como una app de
+// verdad (con su propio ícono) en vez de un simple acceso directo del navegador
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch((e) => console.error('Service worker falló', e));
+}
