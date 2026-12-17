@@ -433,59 +433,33 @@ function enhanceContrast(ctx, w, h) {
   const imgData = ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
   const n = w * h;
+
+  // escala de grises + estiramiento global de contraste ("auto niveles"), el mismo enfoque
+  // que usan casi todas las apps de escaneo. Se abandonó la corrección por zona (comparar
+  // cada pixel contra el fondo de su propio entorno): esa técnica amplificaba el grano de
+  // la foto y dejaba un halo claro alrededor del texto, además de haber causado antes una
+  // página completamente negra y un patrón de mosaico — tres fallas distintas de la misma
+  // idea. El estiramiento global es mucho más simple y no puede producir esos artefactos,
+  // porque el valor nuevo de cada pixel depende solo de sí mismo, nunca de sus vecinos.
   const gray = new Float32Array(n);
+  const hist = new Array(256).fill(0);
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-    gray[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    const g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+    gray[p] = g;
+    hist[Math.max(0, Math.min(255, Math.round(g)))]++;
   }
 
-  // mapa de iluminación local: una versión muy reducida (y por lo tanto "desenfocada") de
-  // la imagen en grises sirve como estimado del fondo/sombra en cada zona de la hoja
-  const mapW = Math.max(8, Math.round(w / 24)), mapH = Math.max(8, Math.round(h / 24));
-  const small = document.createElement('canvas');
-  small.width = mapW; small.height = mapH;
-  const smallCtx = small.getContext('2d');
-  smallCtx.drawImage(ctx.canvas, 0, 0, mapW, mapH);
-  const smallData = smallCtx.getImageData(0, 0, mapW, mapH).data;
+  // recorta el 1% más oscuro y el 1% más claro antes de fijar los extremos: así un puñado
+  // de pixeles de ruido (una mota de polvo, un reflejo) no arruina el estiramiento
+  const cut = Math.max(1, Math.round(n * 0.01));
+  let lo = 0, hi = 255, acc = 0;
+  for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= cut) { lo = v; break; } }
+  acc = 0;
+  for (let v = 255; v >= 0; v--) { acc += hist[v]; if (acc >= cut) { hi = v; break; } }
+  const range = Math.max(1, hi - lo);
 
-  // el mapa chico se vuelve a agrandar con interpolación bilineal propia (en vez de dejar
-  // que lo haga el canvas del navegador): volver a agrandar con drawImage dejaba ver la
-  // cuadrícula de bloques del mapa reducido, como un mosaico, sobre todo el fondo de la hoja
-  function sampleMapBg(x, y) {
-    const gx = (x / w) * mapW - 0.5, gy = (y / h) * mapH - 0.5;
-    const x0 = Math.floor(gx), y0 = Math.floor(gy);
-    const fx = gx - x0, fy = gy - y0;
-    const cx0 = Math.min(Math.max(x0, 0), mapW - 1), cx1 = Math.min(Math.max(x0 + 1, 0), mapW - 1);
-    const cy0 = Math.min(Math.max(y0, 0), mapH - 1), cy1 = Math.min(Math.max(y0 + 1, 0), mapH - 1);
-    function px(xx, yy) {
-      const i = (yy * mapW + xx) * 4;
-      return 0.299 * smallData[i] + 0.587 * smallData[i + 1] + 0.114 * smallData[i + 2];
-    }
-    const top = px(cx0, cy0) * (1 - fx) + px(cx1, cy0) * fx;
-    const bot = px(cx0, cy1) * (1 - fx) + px(cx1, cy1) * fx;
-    return top * (1 - fy) + bot * fy;
-  }
-
-  // cada pixel se compara contra el fondo local (no uno global), así una sombra en una
-  // esquina no deja esa zona más oscura que el resto: se "aplana" la iluminación
-  let gMax = 0;
-  const flattened = new Float32Array(n);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const p = y * w + x;
-      const bg = sampleMapBg(x, y);
-      // el piso de 40 (antes 10) evita que una zona muy oscura (sombra fuerte, borde de la
-      // mesa colado en el recorte) produzca una división casi por cero: ese único pixel
-      // disparaba el máximo global y oscurecía TODA la página al reescalar contra él
-      let v = (gray[p] / Math.max(bg, 40)) * 200; // normaliza contra el fondo local
-      v = Math.min(v, 260); // límite de seguridad: una hoja normal no pasa de ahí
-      flattened[p] = v;
-      if (v > gMax) gMax = v;
-    }
-  }
-  const scaleUp = gMax > 0 ? 255 / gMax : 1;
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
-    let v = flattened[p] * scaleUp;
-    v = Math.min(255, Math.max(0, (v - 128) * 1.15 + 128 + 10));
+    const v = Math.min(255, Math.max(0, ((gray[p] - lo) / range) * 255));
     d[i] = d[i + 1] = d[i + 2] = v;
   }
   ctx.putImageData(imgData, 0, 0);
