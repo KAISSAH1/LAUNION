@@ -636,6 +636,7 @@ document.getElementById('btnSharePage').addEventListener('click', async () => {
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
   setProgress(true, 'Procesando página...');
+  await new Promise(r => setTimeout(r, 20)); // deja pintar el aviso antes de bloquear con el enderezado
   const result = await ensureProcessed(page);
   setProgress(false);
   const blob = buildSinglePagePdf(result);
@@ -648,6 +649,7 @@ document.getElementById('btnDownloadPage').addEventListener('click', async () =>
   if (previewIndex === null) return;
   const page = state.pages[previewIndex];
   setProgress(true, 'Procesando página...');
+  await new Promise(r => setTimeout(r, 20)); // deja pintar el aviso antes de bloquear con el enderezado
   const result = await ensureProcessed(page);
   setProgress(false);
   const blob = buildSinglePagePdf(result);
@@ -739,13 +741,22 @@ els.btnFinishPdf.addEventListener('click', async () => {
   const total = state.pages.length;
   let done = 0;
   setProgress(true, 'Procesando 0 de ' + total + ' página(s)...');
-  // enderezado + corrección de iluminación + OCR de cada página, recién ahora: todas se
-  // lanzan de una vez para que los 2 lectores OCR trabajen en paralelo, como antes
-  await Promise.all(state.pages.map(p => ensureProcessed(p).then(r => {
-    done++;
-    setProgress(true, 'Procesando ' + done + ' de ' + total + ' página(s)...');
-    return r;
-  })));
+  await new Promise(r => setTimeout(r, 20)); // deja pintar el aviso antes de bloquear con el enderezado
+
+  // enderezado + corrección de iluminación + OCR de cada página, recién ahora. El enderezado
+  // de cada página es pesado y síncrono, así que se deja un respiro entre una y otra para que
+  // el contador de abajo se vea avanzar (si no, el toque de "Generar PDF" parece no responder
+  // hasta que termina TODO el trabajo); el OCR, en cambio, sigue yendo en paralelo con el pool
+  const promises = [];
+  for (const p of state.pages) {
+    promises.push(ensureProcessed(p).then(r => {
+      done++;
+      setProgress(true, 'Procesando ' + done + ' de ' + total + ' página(s)...');
+      return r;
+    }));
+    await new Promise(r => setTimeout(r, 0)); // deja pintar antes del enderezado de la siguiente página
+  }
+  await Promise.all(promises);
 
   setProgress(true, 'Generando PDF...');
   await new Promise(r => setTimeout(r, 30));
