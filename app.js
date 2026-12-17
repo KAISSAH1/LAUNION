@@ -445,26 +445,42 @@ function enhanceContrast(ctx, w, h) {
   small.width = mapW; small.height = mapH;
   const smallCtx = small.getContext('2d');
   smallCtx.drawImage(ctx.canvas, 0, 0, mapW, mapH);
-  const bigMap = document.createElement('canvas');
-  bigMap.width = w; bigMap.height = h;
-  const bigCtx = bigMap.getContext('2d');
-  bigCtx.imageSmoothingEnabled = true;
-  bigCtx.drawImage(small, 0, 0, w, h); // al re-agrandar, el navegador la suaviza (actúa como desenfoque)
-  const mapData = bigCtx.getImageData(0, 0, w, h).data;
+  const smallData = smallCtx.getImageData(0, 0, mapW, mapH).data;
+
+  // el mapa chico se vuelve a agrandar con interpolación bilineal propia (en vez de dejar
+  // que lo haga el canvas del navegador): volver a agrandar con drawImage dejaba ver la
+  // cuadrícula de bloques del mapa reducido, como un mosaico, sobre todo el fondo de la hoja
+  function sampleMapBg(x, y) {
+    const gx = (x / w) * mapW - 0.5, gy = (y / h) * mapH - 0.5;
+    const x0 = Math.floor(gx), y0 = Math.floor(gy);
+    const fx = gx - x0, fy = gy - y0;
+    const cx0 = Math.min(Math.max(x0, 0), mapW - 1), cx1 = Math.min(Math.max(x0 + 1, 0), mapW - 1);
+    const cy0 = Math.min(Math.max(y0, 0), mapH - 1), cy1 = Math.min(Math.max(y0 + 1, 0), mapH - 1);
+    function px(xx, yy) {
+      const i = (yy * mapW + xx) * 4;
+      return 0.299 * smallData[i] + 0.587 * smallData[i + 1] + 0.114 * smallData[i + 2];
+    }
+    const top = px(cx0, cy0) * (1 - fx) + px(cx1, cy0) * fx;
+    const bot = px(cx0, cy1) * (1 - fx) + px(cx1, cy1) * fx;
+    return top * (1 - fy) + bot * fy;
+  }
 
   // cada pixel se compara contra el fondo local (no uno global), así una sombra en una
   // esquina no deja esa zona más oscura que el resto: se "aplana" la iluminación
   let gMax = 0;
   const flattened = new Float32Array(n);
-  for (let i = 0, p = 0; i < mapData.length; i += 4, p++) {
-    const bg = 0.299 * mapData[i] + 0.587 * mapData[i + 1] + 0.114 * mapData[i + 2];
-    // el piso de 40 (antes 10) evita que una zona muy oscura (sombra fuerte, borde de la
-    // mesa colado en el recorte) produzca una división casi por cero: ese único pixel
-    // disparaba el máximo global y oscurecía TODA la página al reescalar contra él
-    let v = (gray[p] / Math.max(bg, 40)) * 200; // normaliza contra el fondo local
-    v = Math.min(v, 260); // límite de seguridad: una hoja normal no pasa de ahí
-    flattened[p] = v;
-    if (v > gMax) gMax = v;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      const bg = sampleMapBg(x, y);
+      // el piso de 40 (antes 10) evita que una zona muy oscura (sombra fuerte, borde de la
+      // mesa colado en el recorte) produzca una división casi por cero: ese único pixel
+      // disparaba el máximo global y oscurecía TODA la página al reescalar contra él
+      let v = (gray[p] / Math.max(bg, 40)) * 200; // normaliza contra el fondo local
+      v = Math.min(v, 260); // límite de seguridad: una hoja normal no pasa de ahí
+      flattened[p] = v;
+      if (v > gMax) gMax = v;
+    }
   }
   const scaleUp = gMax > 0 ? 255 / gMax : 1;
   for (let i = 0, p = 0; i < d.length; i += 4, p++) {
